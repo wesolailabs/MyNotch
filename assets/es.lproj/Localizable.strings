@@ -794,12 +794,14 @@
 "Checking calendars…" = "Comprobando calendarios…";
 "Calendars connected · %d" = "Calendarios conectados · %d";
 "Glance facial unlock warning" = "Esta función utiliza Glance y la cámara de tu Mac. No es Face ID de Apple ni ofrece el mismo nivel de seguridad. No recomendamos utilizarla en ordenadores compartidos ni en entornos donde otras personas puedan acceder al dispositivo.";
-"Check the signed copy of Glance in Applications." = "Comprueba la firma de Glance en Aplicaciones.";
+"Could not verify the included copy of Glance. Reinstall MyNotch." = "No se ha podido verificar la copia incluida de Glance. Vuelve a instalar MyNotch.";
 "Close the other copy of Glance first." = "Cierra primero la otra copia de Glance.";
 "Could not open Glance." = "No se ha podido abrir Glance.";
 "Glance is still running. Quit it from its menu." = "Glance sigue abierto. Ciérralo desde su menú.";
-"Glance manages enrollment and unlocking separately. MyNotch cannot confirm whether unlocking is enabled." = "Glance gestiona el registro y el desbloqueo por separado. MyNotch no puede confirmar si el desbloqueo está activado.";
+"Glance is included. Manage enrollment and unlocking in Glance." = "Glance viene incluido. El registro del rostro y el desbloqueo se configuran en Glance.";
 "Running" = "En ejecución";
 "Not running" = "Cerrado";
 "Open Glance" = "Abrir Glance";
 "Quit Glance" = "Salir de Glance";
+"Start Glance" = "Iniciar Glance";
+"Glance requires macOS 15 or later." = "Glance requiere macOS 15 o posterior.";

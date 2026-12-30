@@ -3,11 +3,11 @@ import SwiftUI
 import Security
 import Observation
 
-// Only manage the external application's lifecycle. No Glance settings or secrets.
+// Only manage the bundled application's lifecycle. No Glance settings or secrets.
 @MainActor @Observable
 final class GlanceApp {
     static let shared = GlanceApp()
-    static let location = URL(fileURLWithPath: "/Applications/Glance.app")
+    static let location = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/Glance.app", isDirectory: true)
     private var owned: NSRunningApplication?
     private(set) var busy = false
     private(set) var error: String?
@@ -33,7 +33,7 @@ final class GlanceApp {
             defer { busy = false }
             let url = Self.location
             guard await Task.detached(operation: { Self.valid(url) }).value else {
-                error = L("Check the signed copy of Glance in Applications.")
+                error = L("Could not verify the included copy of Glance. Reinstall MyNotch.")
                 return
             }
             guard NSRunningApplication.runningApplications(withBundleIdentifier: "com.jonathan.glance").allSatisfy({ $0.bundleURL?.standardizedFileURL == url.standardizedFileURL }) else {
@@ -70,10 +70,14 @@ struct GlancePane: View {
             Section {
                 Text(verbatim: "Face Unlock, powered by Glance").font(.title2.bold())
                 Text(L("Glance facial unlock warning")).fixedSize(horizontal: false, vertical: true)
-                Text(L("Glance manages enrollment and unlocking separately. MyNotch cannot confirm whether unlocking is enabled.")).foregroundStyle(.secondary)
+                Text(L("Glance is included. Manage enrollment and unlocking in Glance.")).foregroundStyle(.secondary)
                 LabeledContent("Glance", value: active ? L("Running") : L("Not running"))
                 HStack {
-                    Button(L("Open Glance")) { app.open() }.buttonStyle(.borderedProminent)
+                    if #available(macOS 15, *) {
+                        Button(active ? L("Open Glance") : L("Start Glance")) { app.open() }.buttonStyle(.borderedProminent)
+                    } else {
+                        Text(L("Glance requires macOS 15 or later."))
+                    }
                     if active { Button(L("Quit Glance")) { app.stop() } }
                     if app.busy { ProgressView().controlSize(.small) }
                 }.disabled(app.busy)

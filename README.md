@@ -1,3 +1,6 @@
+> [!NOTE]
+> Rama de desarrollo 20. Esta copia contiene únicamente el código de integración de MyNotch. El control de Glance requiere un componente firmado que no se distribuye aquí. Las instrucciones y descargas siguientes corresponden a [main](https://github.com/wesolailabs/MyNotch/tree/main).
+
 <p align="center">
   <img src="docs/cover.jpg" width="100%" alt="MyNotch con los controles de reproducción en la parte superior de la pantalla">
 </p>
