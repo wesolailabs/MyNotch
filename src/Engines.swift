@@ -1,0 +1,615 @@
+// Data sources: now playing (mediaremote-adapter), volume, brightness,
+// battery and calendar. Everything is event-driven where macOS allows it and
+// only writes to a model when a value actually changed.
+
+import AppKit
+import SwiftUI
+import CoreAudio
+import IOKit.ps
+@preconcurrency import EventKit
+
+// MARK: - Media engine
+
+// Streams now-playing data through the bundled mediaremote-adapter helper
+// (BSD-3-Clause, github.com/ungive/mediaremote-adapter). The helper runs under
+// /usr/bin/perl, which mediaremoted trusts on macOS 15.4 and later.
+final class MediaEngine: @unchecked Sendable {
+    static let shared = MediaEngine()
+
+    private typealias GetBrightnessFn = @convention(c) (UInt32, UnsafeMutablePointer<Float>) -> Int32
+    private var displayHandle: UnsafeMutableRawPointer?
+    private var process: Process?
+    private var stopping = false
+    private var restartDelay: Double = 2
+    private var seekWork: DispatchWorkItem?
+    private var scriptPath: String?
+    private var fwPath: String?
+    private let queue = DispatchQueue(label: "mynotch.media", qos: .userInitiated)
+    private var buffer = Data()
+    private var payload: [String: Any] = [:]
+    private var lastArtworkHash = 0
+    private var lastLook = ""
+    private var artIsIcon = false
+    private var cachedArtwork: NSImage?
+    private var cachedAccent: NSColor?
+    private var iconCache: [String: (String, NSImage?)] = [:]
+
+    func start() {
+        displayHandle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY)
+        let dir = ProcessInfo.processInfo.environment["MYNOTCH_ADAPTER_DIR"] ?? Bundle.main.resourceURL?.path
+        if let dir {
+            let script = dir + "/mediaremote-adapter.pl", fw = dir + "/MediaRemoteAdapter.framework"
+            if FileManager.default.fileExists(atPath: script) && FileManager.default.fileExists(atPath: fw) { scriptPath = script; fwPath = fw }
+        }
+        guard scriptPath != nil else {
+            Task { @MainActor in MediaModel.shared.error = L("The media helper is missing. Reinstall MyNotch.") }
+            return
+        }
+        queue.async { self.clearAbandonedHelpers(); self.startStream(); self.refresh() }
+    }
+
+    /// A crash or force quit leaves the last helper running with nobody listening.
+    /// Ends only this copy of MyNotch's own, and only ones whose app is gone (parent 1).
+    private func clearAbandonedHelpers() {
+        guard let scriptPath else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        p.arguments = ["-P", "1", "-f", NSRegularExpression.escapedPattern(for: scriptPath)]
+        p.standardError = FileHandle.nullDevice
+        do { try p.run(); p.waitUntilExit() } catch {}
+    }
+
+    private func startStream() {
+        guard let scriptPath, let fwPath else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        p.arguments = [scriptPath, fwPath, "stream", "--micros"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.terminationHandler = { [weak self] _ in
+            guard let self else { return }
+            self.queue.async {
+                guard !self.stopping else { return }
+                self.process = nil; self.buffer.removeAll()
+                let delay = self.restartDelay
+                self.restartDelay = min(30, delay * 2)
+                self.queue.asyncAfter(deadline: .now() + delay) {
+                    guard !self.stopping, self.process == nil else { return }
+                    self.startStream(); self.refresh()
+                }
+            }
+        }
+        out.fileHandleForReading.readabilityHandler = { [weak self] fh in
+            let data = fh.availableData
+            guard !data.isEmpty else { fh.readabilityHandler = nil; return }
+            self?.queue.async { self?.ingest(data) }
+        }
+        do { try p.run(); process = p }
+        catch { Task { @MainActor in MediaModel.shared.error = L("Media connection unavailable.") } }
+    }
+
+    private func ingest(_ data: Data) {
+        buffer.append(data)
+        while let idx = buffer.firstIndex(of: 0x0A) {
+            let line = buffer.subdata(in: buffer.startIndex..<idx)
+            buffer.removeSubrange(buffer.startIndex...idx)
+            guard !line.isEmpty,
+                  let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                  obj["type"] as? String == "data",
+                  let update = obj["payload"] as? [String: Any] else { continue }
+            var merged: [String: Any] = (obj["diff"] as? Bool ?? false) ? payload : [:]
+            for (k, v) in update { if v is NSNull { merged.removeValue(forKey: k) } else { merged[k] = v } }
+            payload = merged
+            restartDelay = 2
+            // Some updates (a pause, a resume) arrive without a position. Only
+            // trust the stored elapsed/timestamp when this update carried one.
+            apply(merged, timing: update["elapsedTimeMicros"] is NSNumber || update["timestampEpochMicros"] is NSNumber)
+        }
+    }
+
+    private func appInfo(_ bundleID: String) -> (String, NSImage?) {
+        if let cached = iconCache[bundleID] { return cached }
+        var info: (String, NSImage?) = (L("Media"), nil)
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            let name = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+            let icon = NSWorkspace.shared.icon(forFile: url.path)
+            icon.size = NSSize(width: 64, height: 64)
+            info = (name, icon)
+        }
+        iconCache[bundleID] = info
+        return info
+    }
+
+    private func apply(_ d: [String: Any], timing updateHasTiming: Bool = true) {
+        // While paused the system often reports no position at all; treat that as
+        // "unknown" and hold the current position rather than snapping to 0:00.
+        let timing = updateHasTiming && d["elapsedTimeMicros"] is NSNumber
+        let title = d["title"] as? String ?? ""
+        let artist = d["artist"] as? String ?? ""
+        let album = d["album"] as? String ?? ""
+        let playing = d["playing"] as? Bool ?? false
+        let bundleID = (d["parentApplicationBundleIdentifier"] as? String) ?? (d["bundleIdentifier"] as? String) ?? ""
+        let active = !title.isEmpty || !bundleID.isEmpty
+        let duration = ((d["durationMicros"] as? NSNumber)?.doubleValue ?? 0) / 1_000_000
+        let elapsed = ((d["elapsedTimeMicros"] as? NSNumber)?.doubleValue ?? 0) / 1_000_000
+        let stampMicros = (d["timestampEpochMicros"] as? NSNumber)?.doubleValue ?? 0
+        let stamp = stampMicros > 0 ? Date(timeIntervalSince1970: stampMicros / 1_000_000) : Date()
+        let rateValue = (d["playbackRate"] as? NSNumber)?.doubleValue ?? 1
+        let rate = playing ? (rateValue > 0 ? rateValue : 1) : 0
+        let canSkip = !(d["prohibitsSkip"] as? Bool ?? false)
+        let skip15 = (d["supportsFastForward15Seconds"] as? Bool ?? false) && (d["supportsRewind15Seconds"] as? Bool ?? false)
+
+        if let b64 = d["artworkData"] as? String, !b64.isEmpty {
+            let hash = b64.hashValue
+            if hash != lastArtworkHash, let data = Data(base64Encoded: b64), let image = NSImage.shrunk(data) ?? NSImage(data: data) {
+                lastArtworkHash = hash; cachedArtwork = image; cachedAccent = image.islandAccent()
+            }
+        } else if d["artworkData"] == nil && !active {
+            lastArtworkHash = 0; cachedArtwork = nil; cachedAccent = nil
+        }
+        let artwork = cachedArtwork, accent = cachedAccent
+        let (appName, appIcon) = bundleID.isEmpty ? (L("Media"), nil) : appInfo(bundleID)
+        let look = "\(lastArtworkHash)|\(bundleID)"
+        if look != lastLook { lastLook = look; artIsIcon = cachedArtwork.map { art in appIcon.map(art.looksLike) ?? false } ?? false }
+        let isIcon = artIsIcon
+        let key = bundleID + "|" + title + "|" + artist
+
+        Task { @MainActor in
+            let m = MediaModel.shared
+            let newTrack = key != m.trackKey && !title.isEmpty
+            if m.error != nil { m.error = nil }
+            if m.bundleID != bundleID { SecondPlayer.shared.handOver(from: m, to: bundleID) }
+            if m.active != active { m.active = active }
+            if m.title != title { m.title = title }
+            if m.artist != artist { m.artist = artist }
+            if m.album != album { m.album = album }
+            if m.bundleID != bundleID { m.bundleID = bundleID; m.appName = appName; m.appIcon = appIcon }
+            if m.artwork !== artwork { m.artwork = artwork }
+            if m.artworkIsIcon != isIcon { m.artworkIsIcon = isIcon }
+            if let accent, accent != m.accentNS { m.accentNS = accent; m.accent = Color(nsColor: accent) }
+            if m.canSkip != canSkip { m.canSkip = canSkip }
+            if m.supportsSkip15 != skip15 { m.supportsSkip15 = skip15 }
+            if m.duration != duration { m.duration = duration }
+            if timing || (newTrack && d["elapsedTimeMicros"] is NSNumber) {
+                m.elapsedBase = elapsed; m.stamp = stamp
+            } else if newTrack {
+                m.elapsedBase = 0; m.stamp = Date()
+            } else if m.rate != rate {
+                // Play/pause without a new position: continue from where we are now.
+                let now = Date()
+                m.elapsedBase = m.elapsed(at: now); m.stamp = now
+            }
+            if m.rate != rate { m.rate = rate }
+            if m.playing != playing { withAnimation(Motion.pick(Motion.morph)) { m.playing = playing } }
+            if newTrack {
+                let first = m.trackKey.isEmpty
+                m.trackKey = key
+                if playing && !first && P.trackPeek { IslandModel.shared.showPeek(.track) }
+            }
+            LockCards.shared.reconcile()
+        }
+    }
+
+    func refresh() {
+        guard let scriptPath, let fwPath else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        p.arguments = [scriptPath, fwPath, "get", "--micros"]
+        let out = Pipe()
+        p.standardOutput = out; p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { if p.isRunning { p.terminate() } }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if text == "null" || text.isEmpty { payload = [:]; apply([:]) }
+        else if let d = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] { payload = d; apply(d) }
+    }
+
+    private var lastResync = Date.distantPast
+    /// Asks the system for the exact position again. Called when the island
+    /// opens, when the Mac locks, and every 15 s while a timeline is visible,
+    /// so the scrubber can never drift from Spotify or Music.
+    func resync() {
+        queue.async {
+            guard Date().timeIntervalSince(self.lastResync) > 2 else { return }
+            self.lastResync = Date()
+            self.refresh()
+        }
+    }
+
+    func retry() { queue.async { if self.process == nil && !self.stopping { self.startStream() }; self.refresh() } }
+
+    func stop() {
+        queue.sync { stopping = true; process?.terminationHandler = nil; process?.terminate(); process = nil }
+    }
+
+    private func run(_ args: [String]) {
+        guard let scriptPath, let fwPath else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        p.arguments = [scriptPath, fwPath] + args
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        try? p.run()
+    }
+
+    func send(_ id: Int) { queue.async { self.run(["send", String(id)]) } }
+    func toggle() { send(2) }
+    func next() { send(4) }
+    func previous() { send(5) }
+
+    func seek(to seconds: Double) {
+        guard seconds.isFinite, seconds >= 0 else { return }
+        queue.async {
+            self.seekWork?.cancel()
+            let work = DispatchWorkItem { self.run(["seek", String(Int(seconds * 1_000_000))]) }
+            self.seekWork = work
+            self.queue.asyncAfter(deadline: .now() + 0.08, execute: work)
+        }
+    }
+
+    // Brightness (DisplayServices, private). Read only; MyNotch never sets it.
+    func brightness() -> Float? {
+        guard let dh = displayHandle, let sym = dlsym(dh, "DisplayServicesGetBrightness") else { return nil }
+        let fn = unsafeBitCast(sym, to: GetBrightnessFn.self)
+        var v: Float = 0
+        guard let id = NSScreen.screens.compactMap({ ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value }).first(where: { CGDisplayIsBuiltin($0) != 0 }) else { return nil }
+        return fn(id, &v) == 0 ? v : nil
+    }
+}
+
+// MARK: - System monitor (volume, brightness, battery)
+
+struct BatteryReading: Equatable {
+    let level: Int
+    let plugged: Bool
+    let charging: Bool
+
+    init?(_ source: [String: Any]) {
+        guard source[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+              source[kIOPSIsPresentKey] as? Bool != false,
+              let cap = source[kIOPSCurrentCapacityKey] as? Int,
+              let max = source[kIOPSMaxCapacityKey] as? Int, max > 0, (0...max).contains(cap),
+              let state = source[kIOPSPowerSourceStateKey] as? String,
+              state == kIOPSACPowerValue || state == kIOPSBatteryPowerValue else { return nil }
+        level = Int((Double(cap) * 100 / Double(max)).rounded())
+        plugged = state == kIOPSACPowerValue
+        charging = plugged && (source[kIOPSIsChargingKey] as? Bool == true)
+    }
+
+    static func current() -> BatteryReading? {
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
+        for ps in list {
+            if let source = IOPSGetPowerSourceDescription(snapshot, ps)?.takeUnretainedValue() as? [String: Any],
+               let reading = BatteryReading(source) { return reading }
+        }
+        return nil
+    }
+}
+
+@MainActor
+enum BatteryEventRouter { static var monitor: SystemMonitor? }
+
+@MainActor
+final class SystemMonitor {
+    static let shared = SystemMonitor()
+    private var brightnessTimer: Timer?
+    private var batteryTimer: Timer?
+    private var runLoopSource: CFRunLoopSource?
+    private let volumeWatcher = VolumeWatcher()
+    private var lastVolume: Float = -1
+    private var lastBrightness: Float = -1
+    private var lastAudibleVolume: Float = 0.5
+    private var suppressVolumeHUDUntil = Date.distantPast
+    private var startedAt = Date()
+    private var lastBrightnessKey = Date.distantPast
+    private var keyMonitors: [Any] = []
+
+    func start() {
+        startedAt = Date()
+        batteryChanged()
+        if !SystemModel.shared.hasBattery {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                if !SystemModel.shared.hasBattery { SystemMonitor.shared.batteryChanged() }
+            }
+        }
+        batteryTimer?.invalidate()
+        // Notifications drive updates. A slower fallback covers missed events.
+        let battery = Timer(timeInterval: 60, repeats: true) { _ in
+            MainActor.assumeIsolated { SystemMonitor.shared.batteryChanged() }
+        }
+        battery.tolerance = 6
+        RunLoop.main.add(battery, forMode: .common)
+        batteryTimer = battery
+        BatteryEventRouter.monitor = self
+        let callback: @convention(c) (UnsafeMutableRawPointer?) -> Void = { _ in
+            Task { @MainActor in BatteryEventRouter.monitor?.batteryChanged() }
+        }
+        if let src = IOPSNotificationCreateRunLoopSource(callback, nil) {
+            runLoopSource = src.takeRetainedValue()
+            CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
+        }
+        volumeWatcher.start { Task { @MainActor in SystemMonitor.shared.refreshAudio() } }
+        if let b = MediaEngine.shared.brightness() { SystemModel.shared.brightness = b; lastBrightness = b }
+        // Brightness keys arrive as "system defined" events (NX_KEYTYPE_BRIGHTNESS_UP = 2,
+        // DOWN = 3). Remember when one was pressed so only deliberate changes show the HUD.
+        let handler: (NSEvent) -> Void = { e in
+            guard e.subtype.rawValue == 8 else { return }
+            let code = (e.data1 & 0xFFFF0000) >> 16
+            guard code == 2 || code == 3 else { return }
+            MainActor.assumeIsolated { SystemMonitor.shared.brightnessKeyPressed() }
+        }
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: .systemDefined, handler: handler) { keyMonitors.append(m) }
+        if let m = NSEvent.addLocalMonitorForEvents(matching: .systemDefined, handler: { e in handler(e); return e }) { keyMonitors.append(m) }
+        // There is no brightness notification on macOS; the keys trigger
+        // their own reads, so this slow one only keeps the number fresh. It writes only when the value changes.
+        let t = Timer(timeInterval: 2, repeats: true) { _ in Task { @MainActor in SystemMonitor.shared.brightnessTick() } }
+        t.tolerance = 0.1
+        RunLoop.main.add(t, forMode: .common)
+        brightnessTimer = t
+    }
+
+    private var settled: Bool { Date().timeIntervalSince(startedAt) > 3 }
+
+    func batteryChanged() {
+        let model = SystemModel.shared
+        guard let reading = BatteryReading.current(), reading != model.battery else { return }
+        let previous = model.battery
+        model.battery = reading
+        guard let previous, previous.plugged != reading.plugged else { return }
+        LivingLight.shared.powerChanged(plugged: reading.plugged) {
+            guard P.hudBattery, model.plugged == reading.plugged else { return }
+            IslandModel.shared.showHUD(.battery, value: Double(model.batteryLevel) / 100, charging: reading.plugged, seconds: 2.4)
+        }
+    }
+
+    func refreshAudio() {
+        let defaultDevice = Audio.defaultOutputDevice()
+        let value = Audio.snapshot(defaultDevice)
+        let model = SystemModel.shared
+        let deviceChanged = model.deviceName != value.name
+        if let defaultDevice, model.deviceID != defaultDevice { model.deviceID = defaultDevice }
+        if deviceChanged || model.outputs.isEmpty {
+            let outputs = Audio.outputDevices()
+            if model.outputs != outputs { model.outputs = outputs }
+        }
+        let muteChanged = model.muted != value.muted
+        if deviceChanged { model.deviceName = value.name }
+        if model.volumeSupported != value.supported { model.volumeSupported = value.supported }
+        if model.muted != value.muted { model.muted = value.muted }
+        if model.muteSupported != value.muteSupported { model.muteSupported = value.muteSupported }
+        if value.volume > 0.001 { lastAudibleVolume = value.volume }
+        let effective = value.effectiveVolume
+        if model.volume != effective { model.volume = effective }
+        let changed = lastVolume >= 0 && (abs(effective - lastVolume) > 0.004 || muteChanged) && !deviceChanged
+        if changed, settled, P.hudVolume, Date() > suppressVolumeHUDUntil {
+            IslandModel.shared.showHUD(.volume, value: Double(effective))
+        }
+        lastVolume = effective
+    }
+
+    fileprivate func brightnessKeyPressed() {
+        lastBrightnessKey = Date()
+        // The level changes a moment after the key; read it a few times so the bar follows.
+        for delay in [0.02, 0.08, 0.2, 0.4] { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { SystemMonitor.shared.brightnessTick() } }
+    }
+
+    func brightnessTick() {
+        guard let b = MediaEngine.shared.brightness() else { return }
+        guard abs(b - lastBrightness) > 0.0005 else { return }
+        SystemModel.shared.brightness = b
+        // Only show the HUD right after you press a brightness key — never for True
+        // Tone or auto-brightness adjusting the screen on its own (macOS doesn't either).
+        if lastBrightness >= 0, settled, P.hudBrightness, Date().timeIntervalSince(lastBrightnessKey) < 1.5 {
+            IslandModel.shared.showHUD(.brightness, value: Double(b))
+        }
+        lastBrightness = b
+    }
+
+    func toggleMute() {
+        guard let device = Audio.defaultOutputDevice() else { return }
+        suppressVolumeHUDUntil = Date().addingTimeInterval(1)
+        let s = Audio.snapshot(device)
+        if s.muted || s.effectiveVolume < 0.001 {
+            _ = Audio.setVolume(s.volume > 0.001 ? s.volume : lastAudibleVolume, on: device)
+            _ = Audio.setMuted(false, on: device)
+        } else if !Audio.setMuted(true, on: device) {
+            _ = Audio.setVolume(0, on: device)
+        }
+        refreshAudio()
+    }
+
+    func setVolume(_ v: Float) {
+        guard let device = Audio.defaultOutputDevice() else { return }
+        suppressVolumeHUDUntil = Date().addingTimeInterval(1)
+        let ok = Audio.setVolume(v, on: device)
+        if ok && v > 0 { _ = Audio.setMuted(false, on: device) }
+        SystemModel.shared.audioError = ok ? nil : L("This output doesn't allow volume changes.")
+        refreshAudio()
+    }
+}
+
+// MARK: - Calendar
+
+// Confined to the calendar queue. Create the reader only after authorization.
+private final class CalendarQueryStore: @unchecked Sendable {
+    private var reader: EKEventStore?
+    func store() -> EKEventStore {
+        if let reader { return reader }
+        let store = EKEventStore()
+        reader = store
+        return store
+    }
+    func invalidate() { reader = nil }
+}
+
+@MainActor
+final class CalendarEngine {
+    static let shared = CalendarEngine()
+    private lazy var store = EKEventStore()
+    private let queryStore = CalendarQueryStore()
+    private let queue = DispatchQueue(label: "mynotch.calendar", qos: .utility)
+    private var timer: Timer?
+    private var observer: NSObjectProtocol?
+    private var activeObserver: NSObjectProtocol?
+    private var loadID: UUID?
+    private var requestID: UUID?
+    private var returnedFromSettings: Task<Void,Never>?
+
+    func start() {
+        guard observer == nil else { return }
+        observer = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+        activeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object:nil, queue:.main) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+        refresh()
+        let t = Timer(timeInterval: 60, repeats: true) { [weak self] _ in Task { @MainActor in self?.refresh() } }
+        t.tolerance = 10
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    static func connection(enabled: Bool, access: EKAuthorizationStatus, waiting: Bool, failed: Bool) -> CalendarModel.Connection {
+        guard enabled else { return .disabled }
+        switch access {
+        case .fullAccess: return .loading
+        case .denied: return .denied
+        case .restricted: return .restricted
+        case .writeOnly, .notDetermined: return waiting ? .waiting : (failed ? .retry : .idle)
+        @unknown default: return .restricted
+        }
+    }
+
+    func refresh() {
+        let model = CalendarModel.shared
+        let next = Self.connection(enabled:P.showCalendar, access:EKEventStore.authorizationStatus(for:.event),
+                                   waiting:requestID != nil, failed:model.connection == .retry)
+        if next == .loading {
+            requestID = nil
+            if !model.connected && model.connection != .noAccounts { model.connection = next }
+            load()
+        } else {
+            if next != .waiting { requestID = nil }
+            if loadID != nil || model.connected || model.connection == .noAccounts {
+                loadID = nil
+                queue.async { [queryStore] in queryStore.invalidate() }
+            }
+            clear()
+            model.connection = next
+        }
+    }
+
+    /// A Google, Outlook or other account added to the Mac shares its calendars with every app that may
+    /// read them, so the sign-in stays between macOS and Google. MyNotch never sees it.
+    static func addAccount() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Internet-Accounts-Settings.extension") { NSWorkspace.shared.open(url) }
+    }
+
+    func connect() {
+        if !P.showCalendar { P.set(true,"showCalendar") }
+        refresh()
+        let model = CalendarModel.shared
+        switch model.connection {
+        case .denied:
+            if let url = URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") {
+                NSWorkspace.shared.open(url)
+                // The island is nonactivating. Returning to it need not activate the app.
+                returnedFromSettings?.cancel()
+                returnedFromSettings = Task { [weak self] in
+                    for _ in 0..<45 {
+                        do { try await Task.sleep(for:.seconds(2)) } catch { return }
+                        self?.refresh()
+                        if model.connection != .denied { break }
+                    }
+                }
+            }
+        case .noAccounts: Self.addAccount()
+        case .idle, .retry:
+            let token = UUID()
+            requestID = token
+            model.connection = .waiting
+            NSApp.activate(ignoringOtherApps:true)
+            store.requestFullAccessToEvents { [weak self] granted, error in
+                Task { @MainActor in
+                    guard let self, self.requestID == token else { return }
+                    self.requestID = nil
+                    if !granted || error != nil { model.connection = .retry }
+                    self.refresh()
+                    if model.connection == .idle { model.connection = .retry }
+                }
+            }
+            Task { [weak self] in
+                try? await Task.sleep(for:.seconds(45))
+                guard let self, self.requestID == token else { return }
+                self.requestID = nil
+                model.connection = .retry
+                self.refresh()
+            }
+        default: break
+        }
+    }
+
+    private func clear() {
+        let m = CalendarModel.shared
+        m.title = nil; m.start = nil; m.end = nil; m.id = nil; m.location = nil; m.joinURL = nil
+        m.calendarName = ""; m.color = .accentColor; m.tick()
+    }
+
+    private func load() {
+        guard loadID == nil else { return }
+        let token = UUID()
+        loadID = token
+        let queryStore = self.queryStore
+        queue.async {
+            let store = queryStore.store()
+            let now = Date()
+            let calendars = store.calendars(for: .event)
+            let predicate = store.predicateForEvents(withStart: now.addingTimeInterval(-43200), end: now.addingTimeInterval(7 * 86400), calendars: calendars)
+            let event = store.events(matching: predicate)
+                .filter { !$0.isAllDay && $0.status != .canceled && $0.endDate > now }
+                .sorted { $0.startDate < $1.startDate }.first
+            let title = event?.title, start = event?.startDate, end = event?.endDate, id = event?.eventIdentifier
+            let location = event?.location
+            let join = event.flatMap { CalendarEngine.meetingURL(in: [$0.url?.absoluteString, $0.location, $0.notes]) }
+            let color = event?.calendar.color
+            let name = event?.calendar.title ?? ""
+            let count = calendars.count
+            Task { @MainActor in
+                let engine = CalendarEngine.shared
+                guard engine.loadID == token else { return }
+                guard P.showCalendar, EKEventStore.authorizationStatus(for:.event) == .fullAccess else {
+                    engine.refresh()
+                    return
+                }
+                engine.loadID = nil
+                let m = CalendarModel.shared
+                if m.title != title { m.title = title }
+                if m.start != start { m.start = start }
+                if m.end != end { m.end = end }
+                if m.id != id { m.id = id }
+                if m.location != location { m.location = location }
+                if m.joinURL != join { m.joinURL = join }
+                if let color { m.color = Color(nsColor: color) }
+                m.calendarName = name
+                m.connection = count == 0 ? .noAccounts : .connected(count)
+                m.tick()
+            }
+        }
+    }
+
+    /// Finds a video-call link (Zoom, Meet, Teams, Webex, FaceTime) in an event.
+    nonisolated static func meetingURL(in fields: [String?]) -> URL? {
+        let hosts = ["zoom.us", "meet.google.com", "teams.microsoft.com", "teams.live.com", "webex.com", "facetime.apple.com", "whereby.com", "around.co"]
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return nil }
+        for field in fields.compactMap({ $0 }) {
+            let range = NSRange(field.startIndex..., in: field)
+            for match in detector.matches(in: field, range: range) {
+                if let url = match.url, let host = url.host?.lowercased(), hosts.contains(where: { host.hasSuffix($0) }) { return url }
+            }
+        }
+        return nil
+    }
+}

@@ -1,0 +1,13 @@
+name: Proponer una mejora
+description: Comparte una idea para MyNotch.
+body:
+  - type: textarea
+    id: use
+    attributes:
+      label: ¿Qué te gustaría hacer y cómo lo haces ahora?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: ¿Cómo debería funcionar en la isla?

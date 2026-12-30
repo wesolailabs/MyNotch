@@ -1,0 +1,4 @@
+"NSAppleEventsUsageDescription" = "MyNotch controla la reproducción, guarda tus notas en Notas si la conectas y pide a Finder que restaure los archivos al deshacer un traslado a la papelera.";
+"NSBluetoothAlwaysUsageDescription" = "MyNotch muestra tus AirPods y otros dispositivos Bluetooth y busca ordenadores cercanos a los que enviar archivos.";
+"NSCalendarsFullAccessUsageDescription" = "MyNotch muestra tu próxima reunión en la isla para que puedas unirte con un clic.";
+"NSLocalNetworkUsageDescription" = "MyNotch busca ordenadores y móviles en la red local para enviarles archivos directamente, sin pasar por internet.";

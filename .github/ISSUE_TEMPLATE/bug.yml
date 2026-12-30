@@ -1,0 +1,25 @@
+name: Informar de un error
+description: Describe un fallo reproducible de MyNotch.
+body:
+  - type: markdown
+    attributes:
+      value: Usa datos de ejemplo. Para vulnerabilidades utiliza el canal privado de Seguridad.
+  - type: input
+    id: version
+    attributes:
+      label: Versión de MyNotch, macOS y chip
+      placeholder: MyNotch 0.1.6 (19), macOS 15, Apple M2
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Pasos para reproducir el error
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: ¿Qué esperabas y qué ocurrió?
+    validations:
+      required: true

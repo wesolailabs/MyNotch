@@ -1,0 +1,4 @@
+"NSAppleEventsUsageDescription" = "MyNotch controls what's playing from the island, saves your notes to the Notes app if you connect it, and asks Finder to put a file back when you undo moving it to the Trash.";
+"NSBluetoothAlwaysUsageDescription" = "MyNotch shows your AirPods and other Bluetooth devices when they connect, and finds nearby PCs to send files to with Drop.";
+"NSCalendarsFullAccessUsageDescription" = "MyNotch shows your next meeting in the island, with a one-click Join button.";
+"NSLocalNetworkUsageDescription" = "MyNotch Drop finds PCs and phones on your network and sends files straight to them. Nothing goes through the internet.";
